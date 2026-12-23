@@ -1,124 +1,127 @@
-import genToken from "../config/token.js"
-import User from "../models/user.model.js"
-import bcrypt from "bcryptjs"
-import passport from "passport"
+import genToken from "../config/token.js";
+import User from "../models/user.model.js";
+import bcrypt from "bcryptjs";
+import passport from "passport";
+import { sanitizeUser } from "../middlewares/security.middleware.js";
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-export const signUp = async (req,res)=>{
+const getCookieOptions = () => ({
+    httpOnly: true,
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+    secure: process.env.NODE_ENV === "production"
+});
+
+export const signUp = async (req, res) => {
     try {
-        const {name,email,password}=req.body
-        
-        if(!name || !email || !password){
-            return res.status(400).json({message:"Name, email and password are required"})
-        }
-        
-        const existEmail=await User.findOne({email})
-        if(existEmail){
-            return res.status(400).json({message:"User already exists with this email"})
-        }
-        
-        if(password.length<6){
-            return res.status(400).json({message:"Password must be at least 6 characters"})
+        const rawName = String(req.body.name || "").trim();
+        const rawEmail = String(req.body.email || "").trim().toLowerCase();
+        const password = String(req.body.password || "");
+
+        if (!rawName || !rawEmail || !password) {
+            return res.status(400).json({ message: "Name, email and password are required" });
         }
 
-        const hashedPassword = await bcrypt.hash(password,10)
+        if (rawName.length < 2 || rawName.length > 80) {
+            return res.status(400).json({ message: "Name must be between 2 and 80 characters" });
+        }
+
+        if (!EMAIL_REGEX.test(rawEmail)) {
+            return res.status(400).json({ message: "Please provide a valid email address" });
+        }
+
+        if (password.length < 6 || password.length > 128) {
+            return res.status(400).json({ message: "Password must be between 6 and 128 characters" });
+        }
+
+        const existEmail = await User.findOne({ email: rawEmail });
+        if (existEmail) {
+            return res.status(400).json({ message: "User already exists with this email" });
+        }
+
+        const hashedPassword = await bcrypt.hash(password, 12);
         const user = await User.create({
-            name,password:hashedPassword,email
-        })
+            name: rawName,
+            password: hashedPassword,
+            email: rawEmail
+        });
 
-        const token = await genToken(user._id)
+        const token = await genToken(user._id);
+        res.cookie("token", token, getCookieOptions());
 
-        res.cookie("token",token,{
-            httpOnly:true,
-            maxAge:7*24*60*60*1000,
-            sameSite:"strict",
-            secure:false
-        })
-
-        return res.status(201).json(user)
+        return res.status(201).json(sanitizeUser(user));
     } catch (error) {
-        return res.status(500).json({message:`sign up error ${error}`})
+        console.error("Sign up error:", error.message);
+        return res.status(500).json({ message: "Unable to create account right now" });
     }
-}
+};
 
-export const Login = async (req,res)=>{
+export const Login = async (req, res) => {
     try {
-        const {email,password}=req.body
-        
-        if(!email || !password){
-            return res.status(400).json({message:"Email and password are required"})
-        }
-        
-        const user=await User.findOne({email})
-        if(!user){
-            return res.status(400).json({message:"User not found with this email"})
-        }
-        
-        // Check if user has password (not Google OAuth user)
-        if(!user.password){
-            return res.status(400).json({message:"Please login with Google"})
-        }
-        
-        const isMatch = await bcrypt.compare(password,user.password)
+        const rawEmail = String(req.body.email || "").trim().toLowerCase();
+        const password = String(req.body.password || "");
 
-        if(!isMatch){
-            return res.status(400).json({message:"Incorrect password"})
+        if (!rawEmail || !password) {
+            return res.status(400).json({ message: "Email and password are required" });
         }
 
-        const token = await genToken(user._id)
+        const user = await User.findOne({ email: rawEmail });
+        if (!user) {
+            return res.status(401).json({ message: "Invalid email or password" });
+        }
 
-        res.cookie("token",token,{
-            httpOnly:true,
-            maxAge:7*24*60*60*1000,
-            sameSite:"strict",
-            secure:false
-        })
+        if (!user.password) {
+            return res.status(400).json({ message: "Please sign in with Google" });
+        }
 
-        return res.status(200).json(user)
+        const isMatch = await bcrypt.compare(password, user.password);
+        if (!isMatch) {
+            return res.status(401).json({ message: "Invalid email or password" });
+        }
+
+        const token = await genToken(user._id);
+        res.cookie("token", token, getCookieOptions());
+
+        return res.status(200).json(sanitizeUser(user));
     } catch (error) {
-        return res.status(500).json({message:`login error ${error}`})
+        console.error("Login error:", error.message);
+        return res.status(500).json({ message: "Unable to sign in right now" });
     }
-}
+};
 
-export const logOut = async (req,res)=>{
+export const logOut = async (req, res) => {
     try {
-        res.clearCookie("token")
-        return res.status(200).json({message:"log out successfully"})
+        res.clearCookie("token", {
+            httpOnly: true,
+            sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+            secure: process.env.NODE_ENV === "production"
+        });
+        return res.status(200).json({ message: "Logged out successfully" });
     } catch (error) {
-         return res.status(500).json({message:`log out error ${error}`})
+        console.error("Logout error:", error.message);
+        return res.status(500).json({ message: "Unable to log out right now" });
     }
-}
+};
 
-// Google OAuth
 export const googleAuth = (req, res, next) => {
-    console.log('🔑 Google Auth initiated');
-    passport.authenticate('google', {
-        scope: ['profile', 'email']
+    passport.authenticate("google", {
+        scope: ["profile", "email"]
     })(req, res, next);
 };
 
 export const googleCallback = async (req, res, next) => {
-    console.log('🔙 Google Callback received');
-    
-    passport.authenticate('google', async (err, user) => {
+    passport.authenticate("google", async (err, user) => {
         try {
             if (err) {
                 return res.redirect(`${process.env.CLIENT_URL}/login?error=oauth_error`);
             }
-            
             if (!user) {
                 return res.redirect(`${process.env.CLIENT_URL}/login?error=oauth_failed`);
             }
 
             const token = await genToken(user._id);
-            
-            res.cookie("token", token, {
-                httpOnly: true,
-                maxAge: 7 * 24 * 60 * 60 * 1000,
-                sameSite: "strict",
-                secure: false
-            });
-
+            res.cookie("token", token, getCookieOptions());
             res.redirect(`${process.env.CLIENT_URL}/dashboard`);
         } catch (error) {
             res.redirect(`${process.env.CLIENT_URL}/login?error=server_error`);
@@ -126,28 +129,39 @@ export const googleCallback = async (req, res, next) => {
     })(req, res, next);
 };
 
-// Get current user
 export const getCurrentUser = async (req, res) => {
     try {
-        const user = await User.findById(req.user._id).select('-password');
-        res.status(200).json(user);
+        const user = await User.findById(req.user._id).select("-password");
+        res.status(200).json(sanitizeUser(user));
     } catch (error) {
-        res.status(500).json({ message: `Error fetching user: ${error.message}` });
+        console.error("Fetch user error:", error.message);
+        res.status(500).json({ message: "Error fetching user profile" });
     }
 };
 
-// Update user profile
 export const updateProfile = async (req, res) => {
     try {
-        const { name, assistantName } = req.body;
+        const updates = {};
+        if (typeof req.body.name === "string") {
+            const trimmed = req.body.name.trim();
+            if (trimmed.length < 2 || trimmed.length > 80) {
+                return res.status(400).json({ message: "Name must be between 2 and 80 characters" });
+            }
+            updates.name = trimmed;
+        }
+        if (typeof req.body.assistantName === "string") {
+            updates.assistantName = req.body.assistantName.trim().slice(0, 60);
+        }
+
         const user = await User.findByIdAndUpdate(
             req.user._id,
-            { name, assistantName },
+            updates,
             { new: true }
-        ).select('-password');
-        
-        res.status(200).json(user);
+        ).select("-password");
+
+        res.status(200).json(sanitizeUser(user));
     } catch (error) {
-        res.status(500).json({ message: `Profile update error: ${error.message}` });
+        console.error("Profile update error:", error.message);
+        res.status(500).json({ message: "Profile update failed" });
     }
-}
+};

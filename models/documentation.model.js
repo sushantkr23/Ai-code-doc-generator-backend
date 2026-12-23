@@ -40,8 +40,42 @@ const documentationSchema = new mongoose.Schema({
         type: Number,
         default: 0
     },
-    filePath: String
+    filePath: String,
+    // Cloudinary storage & caching metadata
+    contentHash: {
+        type: String,
+        index: true
+    },
+    inputType: {
+        type: String,
+        enum: ['text', 'image', 'pdf', 'project'],
+        default: 'text'
+    },
+    sourceFileName: String,
+    sourceMimeType: String,
+    sourceFileUrl: String,
+    sourceFilePublicId: String,
+    sourceFileResourceType: {
+        type: String,
+        enum: ['raw', 'image', 'video', 'auto'],
+        default: 'raw'
+    },
+    pdfUrl: String,
+    pdfPublicId: String,
+    pdfResourceType: {
+        type: String,
+        default: 'raw'
+    },
+    historySnapshotUrl: String,
+    historySnapshotPublicId: String,
+    generationType: {
+        type: String,
+        enum: ['ai', 'fallback', 'code-snippet'],
+        default: 'ai'
+    }
 }, { timestamps: true });
+
+documentationSchema.index({ userId: 1, contentHash: 1 });
 
 const Documentation = mongoose.model("Documentation", documentationSchema);
 export default Documentation;

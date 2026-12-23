@@ -2,79 +2,118 @@ import Documentation from '../models/documentation.model.js';
 import UML from '../models/uml.model.js';
 import Project from '../models/project.model.js';
 import ChatHistory from '../models/chat-history.model.js';
+import { escapeRegex } from '../middlewares/security.middleware.js';
 
 export const getUserHistory = async (req, res) => {
     try {
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 10;
-        const type = req.query.type; // 'projects', 'docs', 'umls', or 'all'
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
+        const type = req.query.type; // 'projects', 'docs', 'umls', 'chats', or 'all'
 
         const skip = (page - 1) * limit;
         let history = [];
+        let total = 0;
 
         if (!type || type === 'all') {
-            // Get all activities including chat history
-            const [projects, docs, umls, chats] = await Promise.all([
+            const fetchLimit = skip + limit;
+            const [
+                projects, docs, umls, chats,
+                projectCount, docCount, umlCount, chatCount
+            ] = await Promise.all([
                 Project.find({ userId: req.user._id })
-                    .select('name description status createdAt updatedAt')
+                    .select('name description status detectedLanguages files.originalName files.cloudinaryUrl files.inputType createdAt updatedAt')
                     .sort({ createdAt: -1 })
-                    .limit(limit),
+                    .limit(fetchLimit),
                 Documentation.find({ userId: req.user._id })
                     .populate('projectId', 'name')
-                    .select('title format downloadCount sourceCode sourceLanguage createdAt')
+                    .select('title format downloadCount sourceCode sourceLanguage inputType pdfUrl sourceFileUrl generationType createdAt')
                     .sort({ createdAt: -1 })
-                    .limit(limit),
+                    .limit(fetchLimit),
                 UML.find({ userId: req.user._id })
                     .populate('projectId', 'name')
-                    .select('title diagramType createdAt')
+                    .select('title diagramType imageUrl cloudinaryUrl createdAt')
                     .sort({ createdAt: -1 })
-                    .limit(limit),
+                    .limit(fetchLimit),
                 ChatHistory.find({ userId: req.user._id })
-                    .select('title language fileName createdAt codeLength generationType')
+                    .select('title language fileName inputType pdfUrl sourceFileUrl historySnapshotUrl reuseCount documentationId createdAt codeLength generationType')
                     .sort({ createdAt: -1 })
-                    .limit(limit)
+                    .limit(fetchLimit),
+                Project.countDocuments({ userId: req.user._id }),
+                Documentation.countDocuments({ userId: req.user._id }),
+                UML.countDocuments({ userId: req.user._id }),
+                ChatHistory.countDocuments({ userId: req.user._id })
             ]);
 
-            // Combine and sort by date
+            total = projectCount + docCount + umlCount + chatCount;
+
             history = [
                 ...projects.map(p => ({ ...p.toObject(), type: 'project' })),
                 ...docs.map(d => ({ ...d.toObject(), type: 'documentation' })),
                 ...umls.map(u => ({ ...u.toObject(), type: 'uml' })),
                 ...chats.map(c => ({ ...c.toObject(), type: 'chat', name: c.title }))
-            ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-             .slice(0, limit);
+            ]
+                .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+                .slice(skip, skip + limit);
         } else {
-            // Get specific type
             switch (type) {
-                case 'projects':
-                    const projects = await Project.find({ userId: req.user._id })
-                        .select('name description status createdAt updatedAt')
-                        .sort({ createdAt: -1 })
-                        .skip(skip)
-                        .limit(limit);
+                case 'projects': {
+                    const [projects, count] = await Promise.all([
+                        Project.find({ userId: req.user._id })
+                            .select('name description status detectedLanguages createdAt updatedAt')
+                            .sort({ createdAt: -1 })
+                            .skip(skip)
+                            .limit(limit),
+                        Project.countDocuments({ userId: req.user._id })
+                    ]);
                     history = projects.map(p => ({ ...p.toObject(), type: 'project' }));
+                    total = count;
                     break;
-                
-                case 'docs':
-                    const docs = await Documentation.find({ userId: req.user._id })
-                        .populate('projectId', 'name')
-                        .select('title format downloadCount sourceCode sourceLanguage createdAt')
-                        .sort({ createdAt: -1 })
-                        .skip(skip)
-                        .limit(limit);
+                }
+
+                case 'docs': {
+                    const [docs, count] = await Promise.all([
+                        Documentation.find({ userId: req.user._id })
+                            .populate('projectId', 'name')
+                            .select('title format downloadCount sourceCode sourceLanguage inputType pdfUrl sourceFileUrl generationType createdAt')
+                            .sort({ createdAt: -1 })
+                            .skip(skip)
+                            .limit(limit),
+                        Documentation.countDocuments({ userId: req.user._id })
+                    ]);
                     history = docs.map(d => ({ ...d.toObject(), type: 'documentation' }));
+                    total = count;
                     break;
-                
-                case 'umls':
-                    const umls = await UML.find({ userId: req.user._id })
-                        .populate('projectId', 'name')
-                        .select('title diagramType createdAt')
-                        .sort({ createdAt: -1 })
-                        .skip(skip)
-                        .limit(limit);
+                }
+
+                case 'umls': {
+                    const [umls, count] = await Promise.all([
+                        UML.find({ userId: req.user._id })
+                            .populate('projectId', 'name')
+                            .select('title diagramType imageUrl cloudinaryUrl createdAt')
+                            .sort({ createdAt: -1 })
+                            .skip(skip)
+                            .limit(limit),
+                        UML.countDocuments({ userId: req.user._id })
+                    ]);
                     history = umls.map(u => ({ ...u.toObject(), type: 'uml' }));
+                    total = count;
                     break;
-                
+                }
+
+                case 'chats': {
+                    const [chats, count] = await Promise.all([
+                        ChatHistory.find({ userId: req.user._id })
+                            .select('title language fileName inputType pdfUrl sourceFileUrl historySnapshotUrl reuseCount documentationId createdAt codeLength generationType')
+                            .sort({ createdAt: -1 })
+                            .skip(skip)
+                            .limit(limit),
+                        ChatHistory.countDocuments({ userId: req.user._id })
+                    ]);
+                    history = chats.map(c => ({ ...c.toObject(), type: 'chat', name: c.title }));
+                    total = count;
+                    break;
+                }
+
                 default:
                     return res.status(400).json({ message: 'Invalid type parameter' });
             }
@@ -84,7 +123,9 @@ export const getUserHistory = async (req, res) => {
             history,
             pagination: {
                 current: page,
-                hasNext: history.length === limit,
+                total,
+                totalPages: Math.ceil(total / limit),
+                hasNext: skip + limit < total,
                 hasPrev: page > 1
             }
         });
@@ -95,35 +136,26 @@ export const getUserHistory = async (req, res) => {
 
 export const getUserStats = async (req, res) => {
     try {
-        const [projectCount, docCount, umlCount] = await Promise.all([
+        const [projectCount, docCount, umlCount, chatCount, cloudDocCount, cloudChatCount] = await Promise.all([
             Project.countDocuments({ userId: req.user._id }),
             Documentation.countDocuments({ userId: req.user._id }),
-            UML.countDocuments({ userId: req.user._id })
+            UML.countDocuments({ userId: req.user._id }),
+            ChatHistory.countDocuments({ userId: req.user._id }),
+            Documentation.countDocuments({ userId: req.user._id, pdfUrl: { $ne: null } }),
+            ChatHistory.countDocuments({ userId: req.user._id, historySnapshotUrl: { $ne: null } })
         ]);
 
-        // Get recent activity (last 30 days)
         const thirtyDaysAgo = new Date();
         thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-        const [recentProjects, recentDocs, recentUmls] = await Promise.all([
-            Project.countDocuments({ 
-                userId: req.user._id, 
-                createdAt: { $gte: thirtyDaysAgo } 
-            }),
-            Documentation.countDocuments({ 
-                userId: req.user._id, 
-                createdAt: { $gte: thirtyDaysAgo } 
-            }),
-            UML.countDocuments({ 
-                userId: req.user._id, 
-                createdAt: { $gte: thirtyDaysAgo } 
-            })
+        const [recentProjects, recentDocs, recentUmls, recentChats] = await Promise.all([
+            Project.countDocuments({ userId: req.user._id, createdAt: { $gte: thirtyDaysAgo } }),
+            Documentation.countDocuments({ userId: req.user._id, createdAt: { $gte: thirtyDaysAgo } }),
+            UML.countDocuments({ userId: req.user._id, createdAt: { $gte: thirtyDaysAgo } }),
+            ChatHistory.countDocuments({ userId: req.user._id, createdAt: { $gte: thirtyDaysAgo } })
         ]);
 
-        // Get most used languages
-        const projects = await Project.find({ userId: req.user._id })
-            .select('detectedLanguages');
-        
+        const projects = await Project.find({ userId: req.user._id }).select('detectedLanguages');
         const languageCount = {};
         projects.forEach(project => {
             project.detectedLanguages.forEach(lang => {
@@ -132,7 +164,7 @@ export const getUserStats = async (req, res) => {
         });
 
         const topLanguages = Object.entries(languageCount)
-            .sort(([,a], [,b]) => b - a)
+            .sort(([, a], [, b]) => b - a)
             .slice(0, 5)
             .map(([lang, count]) => ({ language: lang, count }));
 
@@ -141,13 +173,18 @@ export const getUserStats = async (req, res) => {
                 projects: projectCount,
                 documentations: docCount,
                 umlDiagrams: umlCount,
-                total: projectCount + docCount + umlCount
+                chats: chatCount,
+                cloudinarySaved: cloudDocCount + cloudChatCount,
+                total: projectCount + docCount + umlCount + chatCount
             },
             recentActivity: {
                 projects: recentProjects,
+                projectsCreated: recentProjects,
                 documentations: recentDocs,
+                documentationGenerated: recentDocs,
                 umlDiagrams: recentUmls,
-                total: recentProjects + recentDocs + recentUmls
+                chats: recentChats,
+                total: recentProjects + recentDocs + recentUmls + recentChats
             },
             topLanguages
         });
@@ -158,30 +195,25 @@ export const getUserStats = async (req, res) => {
 
 export const searchHistory = async (req, res) => {
     try {
-        const { query, type } = req.query;
-        const page = parseInt(req.query.page) || 1;
-        const limit = parseInt(req.query.limit) || 10;
+        const { type } = req.query;
+        const rawQuery = String(req.query.query || '').trim().slice(0, 100);
+        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+        const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 10));
         const skip = (page - 1) * limit;
 
-        if (!query) {
+        if (!rawQuery) {
             return res.status(400).json({ message: 'Search query is required' });
         }
 
-        const searchRegex = new RegExp(query, 'i');
+        const searchRegex = new RegExp(escapeRegex(rawQuery), 'i');
+        const query = rawQuery;
         let results = [];
 
         if (!type || type === 'projects') {
             const projects = await Project.find({
                 userId: req.user._id,
-                $or: [
-                    { name: searchRegex },
-                    { description: searchRegex }
-                ]
-            }).select('name description status createdAt')
-              .sort({ createdAt: -1 })
-              .skip(skip)
-              .limit(limit);
-            
+                $or: [{ name: searchRegex }, { description: searchRegex }]
+            }).select('name description status createdAt').sort({ createdAt: -1 }).limit(limit);
             results.push(...projects.map(p => ({ ...p.toObject(), type: 'project' })));
         }
 
@@ -190,11 +222,8 @@ export const searchHistory = async (req, res) => {
                 userId: req.user._id,
                 title: searchRegex
             }).populate('projectId', 'name')
-              .select('title format downloadCount createdAt')
-              .sort({ createdAt: -1 })
-              .skip(skip)
-              .limit(limit);
-            
+              .select('title format downloadCount inputType pdfUrl sourceFileUrl createdAt')
+              .sort({ createdAt: -1 }).limit(limit);
             results.push(...docs.map(d => ({ ...d.toObject(), type: 'documentation' })));
         }
 
@@ -203,23 +232,29 @@ export const searchHistory = async (req, res) => {
                 userId: req.user._id,
                 title: searchRegex
             }).populate('projectId', 'name')
-              .select('title diagramType createdAt')
-              .sort({ createdAt: -1 })
-              .skip(skip)
-              .limit(limit);
-            
+              .select('title diagramType imageUrl cloudinaryUrl createdAt')
+              .sort({ createdAt: -1 }).limit(limit);
             results.push(...umls.map(u => ({ ...u.toObject(), type: 'uml' })));
         }
 
-        // Sort combined results by date
+        if (!type || type === 'chats') {
+            const chats = await ChatHistory.find({
+                userId: req.user._id,
+                $or: [{ title: searchRegex }, { fileName: searchRegex }, { language: searchRegex }]
+            }).select('title language fileName inputType pdfUrl sourceFileUrl reuseCount createdAt')
+              .sort({ createdAt: -1 }).limit(limit);
+            results.push(...chats.map(c => ({ ...c.toObject(), type: 'chat', name: c.title })));
+        }
+
         results.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 
         res.status(200).json({
-            results: results.slice(0, limit),
+            results: results.slice(skip, skip + limit),
             query,
             pagination: {
                 current: page,
-                hasNext: results.length === limit,
+                total: results.length,
+                hasNext: skip + limit < results.length,
                 hasPrev: page > 1
             }
         });
@@ -236,85 +271,73 @@ export const getHistoryItemDetail = async (req, res) => {
 
         switch (type) {
             case 'chat':
-                console.log('Fetching chat history:', id);
-                item = await ChatHistory.findOne({ 
-                    _id: id, 
-                    userId: req.user._id 
-                });
-                
+                item = await ChatHistory.findOne({ _id: id, userId: req.user._id });
                 if (item) {
-                    console.log('Chat found:', {
-                        id: item._id,
-                        hasCode: !!item.code,
-                        codeLength: item.code?.length || 0,
-                        hasDoc: !!item.documentation,
-                        docLength: item.documentation?.length || 0
-                    });
-                    
                     const response = {
                         ...item.toObject(),
                         type: 'chat',
-                        codeSnippet: {
+                        codeSnippet: item.code ? {
                             code: item.code,
                             language: item.language
-                        },
+                        } : null,
                         content: item.documentation
                     };
-                    
-                    console.log('Sending response with codeSnippet:', !!response.codeSnippet);
                     return res.status(200).json(response);
                 }
-                
-                console.log('Chat not found');
                 break;
-            
+
             case 'documentation':
-                item = await Documentation.findOne({ 
-                    _id: id, 
-                    userId: req.user._id 
-                }).populate('projectId', 'name files');
-                
+                item = await Documentation.findOne({ _id: id, userId: req.user._id })
+                    .populate('projectId', 'name files');
                 if (item) {
                     const response = {
                         ...item.toObject(),
                         type: 'documentation'
                     };
 
-                    // If it's from code snippet, return source code
                     if (item.sourceCode && item.sourceLanguage) {
                         response.codeSnippet = {
                             code: item.sourceCode,
                             language: item.sourceLanguage
                         };
-                    }
-                    // If it's from project, return project files
-                    else if (item.projectId && item.projectId.files) {
+                    } else if (item.projectId && item.projectId.files) {
                         response.codeFiles = item.projectId.files.map(file => ({
-                            filename: file.filename || file.originalName,
+                            filename: file.originalName || file.filename,
                             language: file.language,
                             path: file.path,
+                            cloudinaryUrl: file.cloudinaryUrl,
+                            inputType: file.inputType,
                             content: file.content
                         }));
                     }
-                    
+
                     return res.status(200).json(response);
                 }
                 break;
-            
+
             case 'project':
-                item = await Project.findOne({ 
-                    _id: id, 
-                    userId: req.user._id 
-                });
+                item = await Project.findOne({ _id: id, userId: req.user._id });
+                if (item) {
+                    return res.status(200).json({
+                        ...item.toObject(),
+                        type: 'project',
+                        codeFiles: item.files.map(file => ({
+                            filename: file.originalName || file.filename,
+                            language: file.language,
+                            path: file.path,
+                            cloudinaryUrl: file.cloudinaryUrl,
+                            inputType: file.inputType,
+                            content: file.content
+                        }))
+                    });
+                }
                 break;
-            
+
             case 'uml':
-                item = await UML.findOne({ 
-                    _id: id, 
-                    userId: req.user._id 
-                }).populate('projectId', 'name');
+                item = await UML.findOne({ _id: id, userId: req.user._id })
+                    .populate('projectId', 'name');
                 break;
-            
+
             default:
                 return res.status(400).json({ message: 'Invalid type' });
         }

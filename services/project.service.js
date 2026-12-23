@@ -1,7 +1,8 @@
 import Project from '../models/project.model.js';
 import fs from 'fs';
-import path from 'path';
 import geminiService from './gemini.service.js';
+import cloudinaryService from './cloudinary.service.js';
+import { getInputTypeForFile } from '../middlewares/upload.middleware.js';
 
 class ProjectService {
     async createProject(userId, projectData, files) {
@@ -15,23 +16,49 @@ class ProjectService {
                 status: 'uploaded'
             });
 
-            // Process uploaded files
             const processedFiles = [];
             const languages = new Set();
 
             for (const file of files) {
-                const content = fs.readFileSync(file.path, 'utf8');
-                const language = geminiService.detectLanguage(file.originalname, content);
-                
+                const inputType = getInputTypeForFile(file.originalname, file.mimetype);
+                const buffer = fs.readFileSync(file.path);
+                const contentHash = cloudinaryService.computeContentHash(buffer);
+
+                let content = '';
+                let language = inputType;
+                if (inputType === 'text') {
+                    content = buffer.toString('utf8');
+                    language = geminiService.detectLanguage(file.originalname, content);
+                }
+
                 languages.add(language);
-                
+
+                // Upload original file to Cloudinary
+                const cloudUpload = await cloudinaryService.uploadSourceBuffer(
+                    buffer,
+                    file.originalname,
+                    file.mimetype,
+                    userId
+                );
+
+                // Clean up local temp file if uploaded to Cloudinary successfully
+                if (cloudUpload) {
+                    cloudinaryService.cleanupLocalFile(file.path);
+                }
+
                 processedFiles.push({
                     filename: file.filename,
                     originalName: file.originalname,
-                    path: file.path,
+                    path: cloudUpload ? null : file.path,
                     size: file.size,
-                    language: language,
-                    content: content
+                    language,
+                    mimeType: file.mimetype,
+                    inputType,
+                    content,
+                    cloudinaryUrl: cloudUpload?.url || null,
+                    cloudinaryPublicId: cloudUpload?.publicId || null,
+                    cloudinaryResourceType: cloudUpload?.resourceType || 'raw',
+                    contentHash
                 });
             }
 
@@ -49,9 +76,9 @@ class ProjectService {
     async getUserProjects(userId, page = 1, limit = 10) {
         try {
             const skip = (page - 1) * limit;
-            
+
             const projects = await Project.find({ userId })
-                .select('-files.content') // Exclude file content for list view
+                .select('-files.content')
                 .sort({ createdAt: -1 })
                 .skip(skip)
                 .limit(limit);
@@ -62,7 +89,8 @@ class ProjectService {
                 projects,
                 pagination: {
                     current: page,
-                    total: Math.ceil(total / limit),
+                    total,
+                    totalPages: Math.ceil(total / limit),
                     hasNext: skip + limit < total,
                     hasPrev: page > 1
                 }
@@ -91,12 +119,17 @@ class ProjectService {
                 throw new Error('Project not found');
             }
 
-            // Clean up uploaded files
-            project.files.forEach(file => {
-                if (fs.existsSync(file.path)) {
+            for (const file of project.files) {
+                if (file.cloudinaryPublicId) {
+                    await cloudinaryService.deleteAsset(
+                        file.cloudinaryPublicId,
+                        file.cloudinaryResourceType || 'raw'
+                    );
+                }
+                if (file.path && fs.existsSync(file.path)) {
                     fs.unlinkSync(file.path);
                 }
-            });
+            }
 
             return project;
         } catch (error) {

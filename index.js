@@ -6,11 +6,16 @@ import cookieParser from "cookie-parser"
 import session from "express-session"
 import passport from "passport"
 import "./config/passport.js"
+import { isCloudinaryConfigured } from "./config/cloudinary.js"
+import { securityHeaders, createRateLimiter } from "./middlewares/security.middleware.js"
+import crypto from "crypto"
 import fs from "fs"
 import path from "path"
 import { fileURLToPath } from 'url'
 
-dotenv.config()
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+dotenv.config({ path: path.join(__dirname, '.env') });
 
 // Import routes
 import authRouter from "./routes/auth.routes.js"
@@ -23,7 +28,7 @@ import chatHistoryRouter from "./routes/chat-history.routes.js"
 const app = express()
 const port = process.env.PORT || 5000
 
-// Create upload directories
+// Create temp upload directories
 const uploadDirs = ['uploads/projects', 'uploads/docs'];
 uploadDirs.forEach(dir => {
     if (!fs.existsSync(dir)) {
@@ -31,24 +36,47 @@ uploadDirs.forEach(dir => {
     }
 });
 
+// Security headers
+app.use(securityHeaders);
+
 // Middleware
+const allowedOrigins = [
+    process.env.CLIENT_URL || "http://localhost:4200",
+    "http://localhost:3000",
+    "http://localhost:4200"
+];
 app.use(cors({
-    origin: [process.env.CLIENT_URL || "http://localhost:4200", "http://localhost:3000", "http://localhost:4200"],
+    origin: allowedOrigins,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization']
+    allowedHeaders: ['Content-Type', 'Authorization'],
+    exposedHeaders: ['Content-Disposition']
 }));
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(cookieParser());
 
-// Session configuration
+// General API rate limit (protects against abuse/scraping)
+app.use('/api', createRateLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 300,
+    keyPrefix: 'api',
+    message: 'Too many requests from this IP. Please try again in a few minutes.'
+}));
+
+// Session configuration (no weak hardcoded secret fallback)
+const sessionSecret = process.env.SESSION_SECRET || process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
+if (!process.env.JWT_SECRET) {
+    console.warn('⚠️ JWT_SECRET is not set in .env — authentication will fail until configured.');
+}
 app.use(session({
-    secret: process.env.JWT_SECRET || 'your-secret-key',
+    secret: sessionSecret,
     resave: false,
     saveUninitialized: false,
     cookie: {
-        secure: false,
+        httpOnly: true,
+        sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+        secure: process.env.NODE_ENV === 'production',
         maxAge: 24 * 60 * 60 * 1000 // 24 hours
     }
 }));
@@ -57,8 +85,8 @@ app.use(session({
 app.use(passport.initialize());
 app.use(passport.session());
 
-// Serve static files
-app.use('/uploads', express.static('uploads'));
+// Note: Public static /uploads exposure removed for security.
+// Files are served from Cloudinary via authenticated signed backend endpoints.
 
 // Routes
 app.use("/api/auth", authRouter);
@@ -70,9 +98,11 @@ app.use("/api/chat-history", chatHistoryRouter);
 
 // Health check
 app.get('/api/health', (req, res) => {
-    res.status(200).json({ 
-        status: 'OK', 
+    res.status(200).json({
+        status: 'OK',
         message: 'AI Code Documentation Generator API is running',
+        cloudinaryConfigured: isCloudinaryConfigured(),
+        geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
         timestamp: new Date().toISOString()
     });
 });
@@ -80,8 +110,8 @@ app.get('/api/health', (req, res) => {
 // Error handling middleware
 app.use((err, req, res, next) => {
     console.error(err.stack);
-    res.status(500).json({ 
-        message: 'Something went wrong!', 
+    res.status(500).json({
+        message: 'Something went wrong!',
         error: process.env.NODE_ENV === 'development' ? err.message : 'Internal server error'
     });
 });
@@ -94,51 +124,9 @@ app.use((req, res) => {
 app.listen(port, () => {
     connectDb();
     console.log(`🚀 AI Code Documentation Generator Server running on port ${port}`);
-    console.log(`📚 API Documentation: http://localhost:${port}/api/health`);
+    console.log(`📚 API Health: http://localhost:${port}/api/health`);
     console.log(`🔗 Client URL: ${process.env.CLIENT_URL}`);
+    console.log(`☁️  Cloudinary: ${isCloudinaryConfigured() ? 'Configured' : 'Not Configured'}`);
+    console.log(`🤖 Gemini AI: ${process.env.GEMINI_API_KEY ? 'Configured' : 'Not Configured'}`);
     console.log(`🔐 Google OAuth: ${process.env.GOOGLE_CLIENT_ID ? 'Configured' : 'Not Configured'}`);
-})
-
-
-
-// Get current directory
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// DEBUG: Check .env loading
-console.log('=== ENV DEBUG START ===');
-console.log('Current directory:', __dirname);
-
-// Load .env with explicit path
-const envPath = path.join(__dirname, '.env');
-console.log('.env path:', envPath);
-
-// Check if .env exists
-if (fs.existsSync(envPath)) {
-    console.log('✅ .env file exists');
-    const envContent = fs.readFileSync(envPath, 'utf8');
-    const lines = envContent.split('\n');
-    const geminiLine = lines.find(line => line.includes('GEMINI_API_KEY'));
-    console.log('GEMINI_API_KEY line in file:', geminiLine ? 'Found' : 'Not found');
-    if (geminiLine) {
-        console.log('Key preview:', geminiLine.substring(0, 30) + '...');
-    }
-} else {
-    console.log('❌ .env file NOT found');
-}
-
-// Load environment variables
-dotenv.config({ path: envPath });
-
-// DEBUG: Check loaded values
-console.log('🔑 GEMINI_API_KEY from process.env:', 
-    process.env.GEMINI_API_KEY 
-    ? `✅ Loaded (${process.env.GEMINI_API_KEY.length} chars)` 
-    : '❌ NOT LOADED'
-);
-
-console.log('PORT:', process.env.PORT);
-console.log('MONGODB_URL:', process.env.MONGODB_URL ? '✅ Loaded' : '❌ Not loaded');
-console.log('=== ENV DEBUG END ===\n');
-
-// Rest of your code remains same...
+});

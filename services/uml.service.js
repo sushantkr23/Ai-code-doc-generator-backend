@@ -1,8 +1,8 @@
 import UML from '../models/uml.model.js';
 import Project from '../models/project.model.js';
 import geminiService from './gemini.service.js';
+import cloudinaryService from './cloudinary.service.js';
 import plantumlEncoder from 'plantuml-encoder';
-import axios from 'axios';
 
 class UMLService {
     async generateUMLDiagram(projectId, userId, diagramType = 'class') {
@@ -14,7 +14,7 @@ class UMLService {
 
             let combinedCode = '';
             for (const file of project.files) {
-                combinedCode += `// File: ${file.originalName}\n${file.content}\n\n`;
+                combinedCode += `// File: ${file.originalName}\n${file.content || '[Binary/media file]'}\n\n`;
             }
 
             const plantUMLCode = await geminiService.generateUMLDiagram(
@@ -23,17 +23,23 @@ class UMLService {
                 diagramType
             );
 
-            // Generate diagram image URL using PlantUML server
-            const encoded = plantumlEncoder.encode(plantUMLCode);
-            const imageUrl = `http://www.plantuml.com/plantuml/png/${encoded}`;
+            const cleanPlantUML = plantUMLCode.replace(/```plantuml|```/gi, '').trim();
+            const encoded = plantumlEncoder.encode(cleanPlantUML);
+            const plantUmlImageUrl = `https://www.plantuml.com/plantuml/png/${encoded}`;
+            const title = `${project.name} - ${diagramType.charAt(0).toUpperCase() + diagramType.slice(1)} Diagram`;
+
+            // Try saving the rendered diagram image to Cloudinary
+            const cloudUpload = await cloudinaryService.uploadUMLImageFromUrl(plantUmlImageUrl, title, userId);
 
             const uml = new UML({
                 projectId,
                 userId,
                 diagramType,
-                plantUMLCode: plantUMLCode.replace(/```plantuml|```/g, '').trim(),
-                imageUrl,
-                title: `${project.name} - ${diagramType.charAt(0).toUpperCase() + diagramType.slice(1)} Diagram`
+                plantUMLCode: cleanPlantUML,
+                imageUrl: cloudUpload?.url || plantUmlImageUrl,
+                cloudinaryUrl: cloudUpload?.url || null,
+                cloudinaryPublicId: cloudUpload?.publicId || null,
+                title
             });
 
             return await uml.save();
@@ -52,12 +58,13 @@ class UMLService {
                 .limit(limit);
 
             const total = await UML.countDocuments({ userId });
-            
+
             return {
                 diagrams,
                 pagination: {
                     current: page,
-                    total: Math.ceil(total / limit),
+                    total,
+                    totalPages: Math.ceil(total / limit),
                     hasNext: skip + limit < total,
                     hasPrev: page > 1
                 }
@@ -71,7 +78,7 @@ class UMLService {
         try {
             const uml = await UML.findOne({ _id: umlId, userId })
                 .populate('projectId', 'name description');
-            
+
             if (!uml) {
                 throw new Error('UML diagram not found');
             }
@@ -87,6 +94,10 @@ class UMLService {
             const uml = await UML.findOneAndDelete({ _id: umlId, userId });
             if (!uml) {
                 throw new Error('UML diagram not found');
+            }
+
+            if (uml.cloudinaryPublicId) {
+                await cloudinaryService.deleteAsset(uml.cloudinaryPublicId, 'image');
             }
 
             return uml;
@@ -109,7 +120,7 @@ class UMLService {
 
             let combinedCode = '';
             for (const file of project.files) {
-                combinedCode += `// File: ${file.originalName}\n${file.content}\n\n`;
+                combinedCode += `// File: ${file.originalName}\n${file.content || '[Binary/media file]'}\n\n`;
             }
 
             const plantUMLCode = await geminiService.generateUMLDiagram(
@@ -118,13 +129,24 @@ class UMLService {
                 newDiagramType
             );
 
-            const encoded = plantumlEncoder.encode(plantUMLCode);
-            const imageUrl = `http://www.plantuml.com/plantuml/png/${encoded}`;
+            const cleanPlantUML = plantUMLCode.replace(/```plantuml|```/gi, '').trim();
+            const encoded = plantumlEncoder.encode(cleanPlantUML);
+            const plantUmlImageUrl = `https://www.plantuml.com/plantuml/png/${encoded}`;
+            const title = `${project.name} - ${newDiagramType.charAt(0).toUpperCase() + newDiagramType.slice(1)} Diagram`;
+
+            const oldPublicId = existingUML.cloudinaryPublicId;
+            const cloudUpload = await cloudinaryService.uploadUMLImageFromUrl(plantUmlImageUrl, title, userId);
+
+            if (cloudUpload && oldPublicId) {
+                await cloudinaryService.deleteAsset(oldPublicId, 'image');
+            }
 
             existingUML.diagramType = newDiagramType;
-            existingUML.plantUMLCode = plantUMLCode.replace(/```plantuml|```/g, '').trim();
-            existingUML.imageUrl = imageUrl;
-            existingUML.title = `${project.name} - ${newDiagramType.charAt(0).toUpperCase() + newDiagramType.slice(1)} Diagram`;
+            existingUML.plantUMLCode = cleanPlantUML;
+            existingUML.imageUrl = cloudUpload?.url || plantUmlImageUrl;
+            existingUML.cloudinaryUrl = cloudUpload?.url || existingUML.cloudinaryUrl;
+            existingUML.cloudinaryPublicId = cloudUpload?.publicId || existingUML.cloudinaryPublicId;
+            existingUML.title = title;
 
             return await existingUML.save();
         } catch (error) {

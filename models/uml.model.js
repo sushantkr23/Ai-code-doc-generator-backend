@@ -26,6 +26,12 @@ const umlSchema = new mongoose.Schema({
     },
     imageUrl: {
         type: String
+    },
+    cloudinaryUrl: {
+        type: String
+    },
+    cloudinaryPublicId: {
+        type: String
     }
 }, { timestamps: true });
 

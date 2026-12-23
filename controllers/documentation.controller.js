@@ -1,8 +1,14 @@
 import documentationService from '../services/documentation.service.js';
 import chatHistoryService from '../services/chat-history.service.js';
 import pdfGeneratorService from '../services/pdf-generator.service.js';
+import cloudinaryService from '../services/cloudinary.service.js';
+import geminiService from '../services/gemini.service.js';
+import { sanitizeFileNameForHeader } from '../middlewares/security.middleware.js';
 import fs from 'fs';
-import path from 'path';
+
+export const getCloudinaryStatus = async (req, res) => {
+    res.status(200).json(cloudinaryService.getStatus());
+};
 
 export const generateDocumentation = async (req, res) => {
     try {
@@ -50,68 +56,52 @@ export const downloadDocumentation = async (req, res) => {
     try {
         const { docId } = req.params;
         console.log('Download request for docId:', docId);
-        
-        const documentation = await documentationService.getDocumentationById(docId, req.user._id);
-        
-        if (!documentation) {
-            return res.status(404).json({ message: 'Documentation not found' });
-        }
 
-        let filePath = documentation.filePath;
-        let fileName = `${documentation.title}.pdf`;
-        
-        // If no PDF file exists or file is missing, generate new PDF
-        if (!filePath || !fs.existsSync(filePath)) {
-            console.log('PDF file not found, generating new PDF...');
-            
-            const pdfResult = await pdfGeneratorService.generatePDF(
-                documentation.content,
-                documentation.title
-            );
-            
-            filePath = pdfResult.filePath;
-            fileName = pdfResult.fileName;
-            
-            // Update documentation with new file path
-            documentation.filePath = filePath;
-            await documentation.save();
-        }
+        const result = await documentationService.downloadDocumentation(docId, req.user._id);
+        const safeFileName = sanitizeFileNameForHeader(result.fileName || 'documentation.pdf');
 
-        // Verify file exists
-        if (!fs.existsSync(filePath)) {
-            return res.status(404).json({ message: 'PDF file could not be generated' });
-        }
-
-        const fileStats = fs.statSync(filePath);
-        console.log('Sending PDF file:', fileName, 'Size:', fileStats.size);
-        
-        // Set proper headers
         res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-        res.setHeader('Content-Length', fileStats.size);
+        res.setHeader('Content-Disposition', `attachment; filename="${safeFileName}"`);
         res.setHeader('Cache-Control', 'no-cache');
-        
-        // Stream the file
-        const fileStream = fs.createReadStream(filePath);
-        
-        fileStream.on('error', (streamError) => {
-            console.error('File stream error:', streamError);
-            if (!res.headersSent) {
-                res.status(500).json({ message: 'Error reading PDF file' });
-            }
-        });
-        
-        fileStream.on('end', () => {
-            console.log('PDF download completed successfully');
-        });
-        
-        fileStream.pipe(res);
-        
+
+        if (result.buffer) {
+            res.setHeader('Content-Length', result.buffer.length);
+            return res.status(200).send(result.buffer);
+        }
+
+        if (result.filePath && fs.existsSync(result.filePath)) {
+            const fileStats = fs.statSync(result.filePath);
+            res.setHeader('Content-Length', fileStats.size);
+            const fileStream = fs.createReadStream(result.filePath);
+            fileStream.on('error', (streamError) => {
+                console.error('File stream error:', streamError);
+                if (!res.headersSent) {
+                    res.status(500).json({ message: 'Error reading PDF file' });
+                }
+            });
+            return fileStream.pipe(res);
+        }
+
+        return res.status(404).json({ message: 'PDF file could not be loaded' });
     } catch (error) {
         console.error('Download error:', error);
         if (!res.headersSent) {
             res.status(500).json({ message: error.message || 'Download failed' });
         }
+    }
+};
+
+export const downloadSourceFile = async (req, res) => {
+    try {
+        const { docId } = req.params;
+        const result = await documentationService.downloadSourceFile(docId, req.user._id);
+        const safeName = sanitizeFileNameForHeader(result.fileName, 'source-file');
+        res.setHeader('Content-Type', result.contentType);
+        res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+        res.setHeader('Content-Length', result.buffer.length);
+        return res.status(200).send(result.buffer);
+    } catch (error) {
+        res.status(404).json({ message: error.message || 'Source file not found' });
     }
 };
 
@@ -130,23 +120,37 @@ export const regenerateDocumentation = async (req, res) => {
         const { docId } = req.params;
         const { format = 'pdf' } = req.body;
 
-        // Get existing documentation to find project
         const existingDoc = await documentationService.getDocumentationById(docId, req.user._id);
-        
-        // Delete old documentation
-        await documentationService.deleteDocumentation(docId, req.user._id);
-        
-        // Generate new documentation
-        const newDocumentation = await documentationService.generateDocumentation(
-            existingDoc.projectId._id,
-            req.user._id,
-            format
-        );
 
-        res.status(200).json({
-            message: 'Documentation regenerated successfully',
-            documentation: newDocumentation
-        });
+        if (existingDoc.projectId && existingDoc.projectId._id) {
+            const projectId = existingDoc.projectId._id;
+            await documentationService.deleteDocumentation(docId, req.user._id);
+            const newDocumentation = await documentationService.generateDocumentation(
+                projectId,
+                req.user._id,
+                format
+            );
+            return res.status(200).json({
+                message: 'Documentation regenerated successfully',
+                documentation: newDocumentation
+            });
+        }
+
+        if (existingDoc.sourceCode) {
+            const { doc: newDocumentation } = await documentationService.generateFromCodeSnippet(
+                existingDoc.sourceCode,
+                existingDoc.sourceLanguage || 'other',
+                existingDoc.sourceFileName || existingDoc.title.replace(/ Documentation$/, ''),
+                req.user._id,
+                { forceRegenerate: true }
+            );
+            return res.status(200).json({
+                message: 'Documentation regenerated successfully',
+                documentation: newDocumentation
+            });
+        }
+
+        return res.status(400).json({ message: 'Cannot regenerate documentation without source code or project' });
     } catch (error) {
         res.status(500).json({ message: error.message });
     }
@@ -154,8 +158,10 @@ export const regenerateDocumentation = async (req, res) => {
 
 export const generateFromCode = async (req, res) => {
     try {
-        const { code, language, fileName } = req.body;
-        
+        const { code, language, fileName, forceRegenerate = false, docStyle = 'detailed' } = req.body;
+        const allowedStyles = ['detailed', 'concise', 'beginner', 'api'];
+        const safeStyle = allowedStyles.includes(docStyle) ? docStyle : 'detailed';
+
         if (!code || !language) {
             return res.status(400).json({ message: 'Code and language are required' });
         }
@@ -164,151 +170,248 @@ export const generateFromCode = async (req, res) => {
             return res.status(400).json({ message: 'Please provide at least 10 characters of code' });
         }
 
-        console.log('Generating documentation from code snippet...');
-        console.log('User logged in:', req.user ? 'Yes' : 'No');
-        
-        let documentation;
-        
+        if (code.length > 200000) {
+            return res.status(400).json({ message: 'Code snippet is too large (max 200,000 characters)' });
+        }
+
+        const safeFileName = fileName || 'code-snippet';
+
         if (req.user && req.user._id) {
-            // User is logged in - save to database
-            console.log('✅ Generating and saving documentation for logged-in user');
-            documentation = await documentationService.generateFromCodeSnippet(
+            const { doc: documentation, reusedFromHistory } = await documentationService.generateFromCodeSnippet(
                 code,
                 language,
-                fileName || 'code-snippet',
-                req.user._id
+                safeFileName,
+                req.user._id,
+                { forceRegenerate: Boolean(forceRegenerate), docStyle: safeStyle }
             );
 
-            // Save to history
+            let chatItem = null;
             try {
-                await chatHistoryService.saveChat(req.user._id, {
-                    code,
-                    language,
-                    fileName: fileName || 'code-snippet',
-                    documentation: documentation.content,
-                    generationType: 'code-snippet'
-                });
+                if (reusedFromHistory && documentation.contentHash) {
+                    chatItem = await chatHistoryService.findReusableChat(req.user._id, documentation.contentHash);
+                    if (chatItem) {
+                        chatItem = await chatHistoryService.markReused(chatItem._id);
+                    }
+                }
+                if (!chatItem) {
+                    chatItem = await chatHistoryService.saveChat(req.user._id, {
+                        code,
+                        language,
+                        fileName: safeFileName,
+                        documentation: documentation.content,
+                        generationType: documentation.generationType || 'ai',
+                        inputType: 'text',
+                        contentHash: documentation.contentHash,
+                        sourceMimeType: documentation.sourceMimeType || 'text/plain',
+                        sourceFileUrl: documentation.sourceFileUrl,
+                        sourceFilePublicId: documentation.sourceFilePublicId,
+                        sourceFileResourceType: documentation.sourceFileResourceType || 'raw',
+                        pdfUrl: documentation.pdfUrl,
+                        pdfPublicId: documentation.pdfPublicId,
+                        pdfResourceType: documentation.pdfResourceType || 'raw',
+                        documentationId: documentation._id
+                    });
+                }
             } catch (historyError) {
-                console.warn('Failed to save chat history:', historyError.message);
+                console.warn('Failed to save/update chat history:', historyError.message);
             }
 
-            res.status(200).json({
-                message: 'Documentation generated successfully',
+            return res.status(200).json({
+                message: reusedFromHistory
+                    ? 'Loaded from saved Cloudinary history (no regeneration needed)'
+                    : 'Documentation generated and saved successfully',
+                reusedFromHistory,
                 documentation: {
                     id: documentation._id,
+                    _id: documentation._id,
                     title: documentation.title,
                     content: documentation.content,
-                    format: documentation.format
-                }
-            });
-        } else {
-            // Guest user - generate documentation without saving
-            console.log('👥 Generating documentation for guest user (no save)');
-            const geminiService = (await import('../services/gemini.service.js')).default;
-            const docContent = await geminiService.generateDetailedDocumentation(
-                code,
-                language,
-                fileName || 'code-snippet'
-            );
-            
-            res.status(200).json({
-                message: 'Documentation generated successfully (not saved)',
-                documentation: {
-                    title: `${fileName || 'code-snippet'} Documentation`,
-                    content: docContent,
-                    format: 'markdown'
+                    format: documentation.format,
+                    inputType: documentation.inputType || 'text',
+                    pdfUrl: documentation.pdfUrl || null,
+                    sourceFileUrl: documentation.sourceFileUrl || null,
+                    historySnapshotUrl: chatItem?.historySnapshotUrl || null,
+                    chatHistoryId: chatItem?._id || null,
+                    reuseCount: chatItem?.reuseCount || 0,
+                    generationType: documentation.generationType || 'ai'
                 }
             });
         }
+
+        // Guest user - generate without saving
+        const genResult = await geminiService.generateDocumentationWithMeta(code, language, safeFileName, safeStyle);
+
+        res.status(200).json({
+            message: 'Documentation generated successfully (login to save history to Cloudinary)',
+            reusedFromHistory: false,
+            documentation: {
+                title: `${safeFileName} Documentation`,
+                content: genResult.content,
+                format: 'markdown',
+                inputType: 'text',
+                generationType: genResult.generationType
+            }
+        });
     } catch (error) {
         console.error('Code documentation error:', error);
-        
-        res.status(500).json({ 
-            message: error.message || 'Failed to generate documentation',
-            details: process.env.NODE_ENV === 'development' ? error.stack : undefined
+        res.status(500).json({
+            message: error.message || 'Failed to generate documentation'
+        });
+    }
+};
+
+export const generateFromFile = async (req, res) => {
+    try {
+        const file = req.file;
+        if (!file) {
+            return res.status(400).json({ message: 'Please upload a valid txt, code, image, or PDF file' });
+        }
+
+        const languageHint = req.body.language || 'auto';
+        const allowedStyles = ['detailed', 'concise', 'beginner', 'api'];
+        const docStyle = allowedStyles.includes(req.body.docStyle) ? req.body.docStyle : 'detailed';
+        const forceRegenerate = req.body.forceRegenerate === 'true' || req.body.forceRegenerate === true;
+        const userId = req.user?._id || null;
+
+        const { doc: documentation, extractedCode, language, inputType, reusedFromHistory } =
+            await documentationService.generateFromUploadedFile(file, languageHint, userId, { forceRegenerate, docStyle });
+
+        let chatItem = null;
+        if (userId && documentation._id) {
+            try {
+                if (reusedFromHistory && documentation.contentHash) {
+                    chatItem = await chatHistoryService.findReusableChat(userId, documentation.contentHash);
+                    if (chatItem) {
+                        chatItem = await chatHistoryService.markReused(chatItem._id);
+                    }
+                }
+                if (!chatItem) {
+                    chatItem = await chatHistoryService.saveChat(userId, {
+                        code: extractedCode || documentation.sourceCode || '',
+                        language: language || documentation.sourceLanguage || inputType,
+                        fileName: file.originalname,
+                        documentation: documentation.content,
+                        generationType: documentation.generationType || 'ai',
+                        inputType: inputType || documentation.inputType || 'text',
+                        contentHash: documentation.contentHash,
+                        sourceMimeType: file.mimetype,
+                        sourceFileUrl: documentation.sourceFileUrl,
+                        sourceFilePublicId: documentation.sourceFilePublicId,
+                        sourceFileResourceType: documentation.sourceFileResourceType || 'raw',
+                        pdfUrl: documentation.pdfUrl,
+                        pdfPublicId: documentation.pdfPublicId,
+                        pdfResourceType: documentation.pdfResourceType || 'raw',
+                        documentationId: documentation._id
+                    });
+                }
+            } catch (historyError) {
+                console.warn('Failed to save file chat history:', historyError.message);
+            }
+        }
+
+        res.status(200).json({
+            message: reusedFromHistory
+                ? 'Loaded from saved Cloudinary history (no regeneration needed)'
+                : userId
+                    ? `${inputType.toUpperCase()} analyzed and saved to Cloudinary`
+                    : `${inputType.toUpperCase()} analyzed successfully (login to save history to Cloudinary)`,
+            reusedFromHistory,
+            documentation: {
+                id: documentation._id || null,
+                _id: documentation._id || null,
+                title: documentation.title,
+                content: documentation.content,
+                extractedCode: extractedCode || documentation.sourceCode || '',
+                language: language || documentation.sourceLanguage || inputType,
+                fileName: file.originalname,
+                inputType: inputType || documentation.inputType || 'text',
+                format: documentation.format || 'pdf',
+                pdfUrl: documentation.pdfUrl || null,
+                sourceFileUrl: documentation.sourceFileUrl || null,
+                historySnapshotUrl: chatItem?.historySnapshotUrl || null,
+                chatHistoryId: chatItem?._id || null,
+                reuseCount: chatItem?.reuseCount || 0,
+                generationType: documentation.generationType || 'ai'
+            }
+        });
+    } catch (error) {
+        console.error('File documentation error:', error);
+        res.status(500).json({
+            message: error.message || 'Failed to analyze uploaded file'
         });
     }
 };
 
 export const generatePDFFromCode = async (req, res) => {
     try {
-        console.log('PDF generation request received');
-        console.log('User logged in:', req.user ? 'Yes' : 'No');
-        const { code, language, fileName, documentation } = req.body;
-        
-        // Generate documentation if not provided
+        const { code, language, fileName, documentation, docId, pdfUrl } = req.body;
+
+        // 1. If a saved docId is supplied, serve its Cloudinary PDF directly (no regeneration!)
+        if (docId && req.user?._id) {
+            try {
+                const existing = await documentationService.downloadDocumentation(docId, req.user._id);
+                res.setHeader('Content-Type', 'application/pdf');
+                res.setHeader('Content-Disposition', `attachment; filename="${existing.fileName}"`);
+                if (existing.buffer) {
+                    res.setHeader('Content-Length', existing.buffer.length);
+                    return res.status(200).send(existing.buffer);
+                }
+                if (existing.filePath && fs.existsSync(existing.filePath)) {
+                    const stats = fs.statSync(existing.filePath);
+                    res.setHeader('Content-Length', stats.size);
+                    return fs.createReadStream(existing.filePath).pipe(res);
+                }
+            } catch (reuseErr) {
+                console.warn('Could not reuse existing PDF by docId, regenerating:', reuseErr.message);
+            }
+        }
+
+        // 2. If a trusted URL from THIS app's configured Cloudinary account is supplied, proxy it
+        const configuredCloudName = (process.env.CLOUDINARY_CLOUD_NAME || '').trim().replace(/^['"]|['"]$/g, '');
+        const trustedPrefix = configuredCloudName ? `https://res.cloudinary.com/${configuredCloudName}/` : null;
+        if (pdfUrl && typeof pdfUrl === 'string' && trustedPrefix && pdfUrl.startsWith(trustedPrefix)) {
+            try {
+                const buffer = await cloudinaryService.fetchBufferFromUrl(pdfUrl);
+                const safeName = sanitizeFileNameForHeader(`${pdfGeneratorService.cleanFileName(fileName || 'code-documentation')}.pdf`);
+                res.setHeader('Content-Type', 'application/pdf');
+                res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+                res.setHeader('Content-Length', buffer.length);
+                return res.status(200).send(buffer);
+            } catch (cloudErr) {
+                console.warn('Failed to fetch Cloudinary PDF URL, regenerating:', cloudErr.message);
+            }
+        }
+
+        // 3. Otherwise generate PDF buffer directly (no orphan disk files)
         let docContent = documentation;
         if (!docContent && code && language) {
-            console.log('📝 Generating documentation for PDF...');
-            const geminiService = (await import('../services/gemini.service.js')).default;
             docContent = await geminiService.generateDetailedDocumentation(
                 code,
                 language,
                 fileName || 'code-snippet'
             );
         }
-        
+
         if (!docContent || docContent.trim().length === 0) {
             return res.status(400).json({ message: 'Documentation content is required for PDF generation' });
         }
 
         const docFileName = fileName || 'code-documentation';
-        console.log('Generating PDF for:', docFileName);
-        
-        const pdfResult = await pdfGeneratorService.generatePDF(
+        const { buffer, fileName: pdfFileName } = await pdfGeneratorService.generatePDFBuffer(
             docContent,
             docFileName
         );
 
-        console.log('✅ PDF generated successfully:', pdfResult.fileName);
-
-        // Verify file exists
-        if (!fs.existsSync(pdfResult.filePath)) {
-            throw new Error('Generated PDF file not found');
-        }
-
-        const fileStats = fs.statSync(pdfResult.filePath);
-        console.log('PDF size:', (fileStats.size / 1024).toFixed(2), 'KB');
-        
-        // Set proper headers for PDF download
         res.setHeader('Content-Type', 'application/pdf');
-        res.setHeader('Content-Disposition', `attachment; filename="${pdfResult.fileName}"`);
-        res.setHeader('Content-Length', fileStats.size);
+        res.setHeader('Content-Disposition', `attachment; filename="${pdfFileName}"`);
+        res.setHeader('Content-Length', buffer.length);
         res.setHeader('Cache-Control', 'no-cache');
-        
-        // Create and pipe file stream
-        const fileStream = fs.createReadStream(pdfResult.filePath);
-        
-        fileStream.on('error', (streamError) => {
-            console.error('File stream error:', streamError);
-            if (!res.headersSent) {
-                res.status(500).json({ message: 'Error reading PDF file' });
-            }
-        });
-        
-        fileStream.on('end', () => {
-            console.log('✅ PDF file sent successfully');
-            // Clean up temporary file after a delay
-            setTimeout(() => {
-                try {
-                    if (fs.existsSync(pdfResult.filePath)) {
-                        fs.unlinkSync(pdfResult.filePath);
-                        console.log('🗑️ Temporary PDF file cleaned up');
-                    }
-                } catch (cleanupError) {
-                    console.warn('Failed to cleanup PDF file:', cleanupError.message);
-                }
-            }, 10000); // 10 seconds delay
-        });
-        
-        fileStream.pipe(res);
-        
+        return res.status(200).send(buffer);
     } catch (error) {
         console.error('PDF generation error:', error);
         if (!res.headersSent) {
-            res.status(500).json({ 
-                message: error.message || 'Failed to generate PDF',
-                details: process.env.NODE_ENV === 'development' ? error.stack : undefined
+            res.status(500).json({
+                message: error.message || 'Failed to generate PDF'
             });
         }
     }

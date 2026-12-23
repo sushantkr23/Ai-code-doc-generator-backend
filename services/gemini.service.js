@@ -30,36 +30,256 @@ class GeminiService {
         }
     }
 
-    async generateDocumentation(codeContent, language, filename) {
+    getStyleInstruction(docStyle = 'detailed') {
+        const styles = {
+            concise: 'STYLE: Be crisp and concise. Focus on bullet points, signatures, key flow, and quick-start usage so a senior developer can scan it in 30 seconds.',
+            beginner: 'STYLE: Explain in simple, beginner-friendly language using short analogies. Define programming terms used, walk through every important line step-by-step, and highlight common mistakes.',
+            api: 'STYLE: Write production-grade API/technical reference documentation. Include signatures, parameter/return tables, error handling/exceptions, edge cases, time & space complexity, and copy-paste usage examples.',
+            detailed: 'STYLE: Write thorough, clear, educational documentation explaining both WHAT the code does and WHY it works that way.'
+        };
+        return styles[docStyle] || styles.detailed;
+    }
+
+    async generateDocumentationWithMeta(codeContent, language, filename, docStyle = 'detailed') {
         if (!this.useGeminiAPI) {
             console.log('Using enhanced fallback documentation');
-            return this.generateEnhancedFallbackDocumentation(codeContent, language, filename);
+            return {
+                content: this.generateEnhancedFallbackDocumentation(codeContent, language, filename),
+                generationType: 'fallback'
+            };
         }
 
         try {
-            console.log('🤖 Using Gemini API for documentation generation...');
-            const prompt = this.createComprehensivePrompt(codeContent, language, filename);
-            
+            console.log(`🤖 Using Gemini API for documentation generation (style=${docStyle})...`);
+            const prompt = this.createComprehensivePrompt(codeContent, language, filename, docStyle);
+
             const result = await this.model.generateContent(prompt);
             const response = await result.response;
             const documentation = response.text();
-            
-            if (documentation && documentation.length > 300) {
+
+            if (documentation && documentation.trim().length > 150) {
                 console.log('✅ Gemini API documentation generated successfully');
-                return documentation;
+                return {
+                    content: documentation,
+                    generationType: 'ai'
+                };
             } else {
                 console.log('⚠️ Gemini response too short, using fallback');
-                return this.generateEnhancedFallbackDocumentation(codeContent, language, filename);
+                return {
+                    content: this.generateEnhancedFallbackDocumentation(codeContent, language, filename),
+                    generationType: 'fallback'
+                };
             }
         } catch (error) {
             console.error('❌ Gemini API error:', error.message);
             console.log('🔄 Falling back to enhanced documentation');
-            return this.generateEnhancedFallbackDocumentation(codeContent, language, filename);
+            return {
+                content: this.generateEnhancedFallbackDocumentation(codeContent, language, filename),
+                generationType: 'fallback'
+            };
         }
     }
 
-    createComprehensivePrompt(codeContent, language, filename) {
-        return `You are an expert code documentation writer. Analyze this ${language} code and create clear, educational documentation.
+    async generateDocumentationFromFile(fileBuffer, mimeType, originalName, languageHint = 'auto', docStyle = 'detailed') {
+        const lowerMime = (mimeType || '').toLowerCase();
+        const ext = path.extname(originalName || '').toLowerCase();
+        const isImage = lowerMime.startsWith('image/') || ['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext);
+        const isPdf = lowerMime === 'application/pdf' || ext === '.pdf';
+
+        // Plain text or code file
+        if (!isImage && !isPdf) {
+            const textContent = fileBuffer.toString('utf8');
+            const detectedLanguage = (languageHint && languageHint !== 'auto' && languageHint !== 'other')
+                ? languageHint
+                : this.detectLanguage(originalName, textContent);
+            const docResult = await this.generateDocumentationWithMeta(textContent, detectedLanguage, originalName, docStyle);
+            return {
+                documentation: docResult.content,
+                extractedCode: textContent,
+                language: detectedLanguage === 'unknown' ? 'other' : detectedLanguage,
+                generationType: docResult.generationType,
+                inputType: 'text'
+            };
+        }
+
+        const effectiveMime = isPdf
+            ? 'application/pdf'
+            : (lowerMime.startsWith('image/') ? lowerMime : `image/${ext.replace('.', '') === 'jpg' ? 'jpeg' : ext.replace('.', '')}`);
+        const inputType = isPdf ? 'pdf' : 'image';
+
+        if (!this.useGeminiAPI) {
+            const placeholderCode = `// Uploaded ${inputType.toUpperCase()} file: ${originalName}\n// GEMINI_API_KEY is required to extract and analyze code from ${inputType} files.`;
+            return {
+                documentation: `# ${originalName} - ${inputType.toUpperCase()} Analysis\n\n⚠️ **Gemini AI is not configured.** Please set \`GEMINI_API_KEY\` in \`backend/.env\` to extract and generate full documentation from uploaded ${inputType} files.\n`,
+                extractedCode: placeholderCode,
+                language: languageHint && languageHint !== 'auto' ? languageHint : inputType,
+                generationType: 'fallback',
+                inputType
+            };
+        }
+
+        try {
+            console.log(`🤖 Analyzing uploaded ${inputType.toUpperCase()} (${originalName}) with Gemini (style=${docStyle})...`);
+            const styleGuide = this.getStyleInstruction(docStyle);
+            const prompt = `You are an expert software engineer and technical documentation writer.
+${styleGuide}
+Carefully inspect the attached ${inputType.toUpperCase()} file named "${originalName}" and extract EVERY piece of code, configuration, logic, comments, diagrams, or text visible in it.
+
+Return comprehensive Markdown documentation with the following exact structure:
+
+# ${originalName} - Complete Code Documentation
+
+## Detected Language
+Write ONLY the primary programming language name in lowercase on a single line (for example: python, javascript, java, cpp, typescript, html, css, sql, or text).
+
+## Extracted Code
+Provide the complete, accurately transcribed code from the ${inputType} inside a single fenced code block. If the file contains multiple snippets or text, include everything faithfully.
+
+## 📋 Overview
+Explain clearly what this code/document does and its main purpose.
+
+## 🔑 Key Components
+### Imports / Dependencies
+List every import, library, package, or dependency mentioned and explain why it is used.
+
+### Classes / Structures (if any)
+Explain each class, interface, struct, or data model with its attributes and responsibilities.
+
+### Variables & Constants
+List every important variable/constant with its name, type, and purpose.
+
+### Functions / Methods
+For every function/method explain:
+- Name & signature
+- Parameters
+- Return value
+- Step-by-step purpose and behavior
+
+## 📖 Full Code Explanation
+Walk through the entire code section by section and line by line for important logic. Explain WHY things work the way they do, including control flow, loops, conditions, error handling, and data processing.
+
+## 💻 How to Use & Run
+Requirements, setup steps, and run commands.
+
+## 💡 Practical Example
+Show realistic sample input, execution flow, and output.
+
+## ⚠️ Edge Cases, Bugs & Improvements
+Note any potential bugs, edge cases, complexity notes (time/space), and recommended improvements.
+
+## ⚡ Key Takeaways
+Summarize the most important points to remember.`;
+
+            const filePart = {
+                inlineData: {
+                    data: fileBuffer.toString('base64'),
+                    mimeType: effectiveMime
+                }
+            };
+
+            const result = await this.model.generateContent([prompt, filePart]);
+            const response = await result.response;
+            const documentation = response.text();
+
+            if (!documentation || documentation.trim().length < 100) {
+                throw new Error('AI returned insufficient content for the uploaded file');
+            }
+
+            const extractedCode = this.extractCodeBlockFromDoc(documentation) || '';
+            const detectedLanguage = this.extractLanguageFromDoc(documentation, languageHint, inputType);
+
+            console.log(`✅ ${inputType.toUpperCase()} analyzed successfully (${documentation.length} chars, lang=${detectedLanguage})`);
+            return {
+                documentation,
+                extractedCode,
+                language: detectedLanguage,
+                generationType: 'ai',
+                inputType
+            };
+        } catch (error) {
+            console.error(`❌ Gemini ${inputType} analysis error:`, error.message);
+            return {
+                documentation: `# ${originalName} - ${inputType.toUpperCase()} Analysis Failed\n\nWe saved your uploaded ${inputType} file securely to Cloudinary, but AI analysis failed.\n\n**Error:** ${error.message}\n\nPlease verify your \`GEMINI_API_KEY\` and try regenerating.`,
+                extractedCode: '',
+                language: languageHint && languageHint !== 'auto' ? languageHint : inputType,
+                generationType: 'fallback',
+                inputType
+            };
+        }
+    }
+
+    extractCodeBlockFromDoc(docText) {
+        if (!docText) return '';
+        const sectionMatch = docText.match(/##\s*Extracted Code[\s\S]*?```[^\n]*\n([\s\S]*?)```/i);
+        if (sectionMatch && sectionMatch[1]) {
+            return sectionMatch[1].trim();
+        }
+        const firstBlock = docText.match(/```[^\n]*\n([\s\S]*?)```/);
+        if (firstBlock && firstBlock[1]) {
+            return firstBlock[1].trim();
+        }
+        return '';
+    }
+
+    extractLanguageFromDoc(docText, languageHint, fallbackType) {
+        if (languageHint && languageHint !== 'auto' && languageHint !== 'other') {
+            return languageHint.toLowerCase();
+        }
+        const match = docText.match(/##\s*Detected Language\s*\n+\s*([a-zA-Z0-9+#_-]+)/i);
+        if (match && match[1]) {
+            const lang = match[1].toLowerCase().trim();
+            const map = { 'c++': 'cpp', 'c#': 'csharp', 'js': 'javascript', 'ts': 'typescript', 'py': 'python' };
+            return map[lang] || lang;
+        }
+        return fallbackType || 'other';
+    }
+
+    async generateUMLDiagram(codeContent, languages, diagramType = 'class') {
+        const fallbackPlantUML = `@startuml
+title ${diagramType.toUpperCase()} Diagram (${languages || 'code'})
+class MainProgram {
+  +main()
+}
+note right of MainProgram
+  Auto-generated UML fallback.
+  Configure GEMINI_API_KEY for full AI UML diagrams.
+end note
+@enduml`;
+
+        if (!this.useGeminiAPI) {
+            return fallbackPlantUML;
+        }
+
+        try {
+            const prompt = `Generate ONLY valid PlantUML code for a "${diagramType}" diagram representing the following ${languages} code.
+Do NOT include extra explanation outside the PlantUML block. Start with @startuml and end with @enduml.
+
+CODE:
+${codeContent.slice(0, 12000)}`;
+
+            const result = await this.model.generateContent(prompt);
+            const response = await result.response;
+            const raw = response.text().replace(/```plantuml|```/gi, '').trim();
+
+            if (raw.includes('@startuml') && raw.includes('@enduml')) {
+                return raw;
+            }
+            return `@startuml\n${raw}\n@enduml`;
+        } catch (error) {
+            console.error('❌ Gemini UML generation error:', error.message);
+            return fallbackPlantUML;
+        }
+    }
+
+    async generateDocumentation(codeContent, language, filename) {
+        const result = await this.generateDocumentationWithMeta(codeContent, language, filename);
+        return result.content;
+    }
+
+    createComprehensivePrompt(codeContent, language, filename, docStyle = 'detailed') {
+        const styleGuide = this.getStyleInstruction(docStyle);
+        return `You are an expert code documentation writer. Analyze this ${language} code and create clear documentation.
+${styleGuide}
 
 CODE:
 \`\`\`${language}
@@ -163,8 +383,8 @@ Be clear and educational. Explain concepts so someone learning can understand.`;
         try {
             const documentation = await this.generateDocumentation(codeContent, language, filename);
             
-            // Ensure we have sufficient documentation
-            if (documentation && documentation.length > 1500) {
+            // Accept any substantive documentation (AI or fallback)
+            if (documentation && documentation.trim().length > 150) {
                 console.log(`✅ Documentation generated: ${documentation.length} characters`);
                 return documentation;
             } else {
@@ -1613,7 +1833,13 @@ readline.question('Enter a number: ', (number) => {
             'yaml': 'yaml',
             'yml': 'yaml',
             'md': 'markdown',
-            'txt': 'text'
+            'txt': 'text',
+            'pdf': 'pdf',
+            'png': 'image',
+            'jpg': 'image',
+            'jpeg': 'image',
+            'webp': 'image',
+            'gif': 'image'
         };
         
         return languageMap[ext] || 'unknown';

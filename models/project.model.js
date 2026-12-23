@@ -11,7 +11,7 @@ const projectFileSchema = new mongoose.Schema({
     },
     path: {
         type: String,
-        required: true
+        required: false
     },
     size: {
         type: Number,
@@ -21,9 +21,22 @@ const projectFileSchema = new mongoose.Schema({
         type: String,
         required: true
     },
+    mimeType: String,
+    inputType: {
+        type: String,
+        enum: ['text', 'image', 'pdf'],
+        default: 'text'
+    },
     content: {
         type: String
-    }
+    },
+    cloudinaryUrl: String,
+    cloudinaryPublicId: String,
+    cloudinaryResourceType: {
+        type: String,
+        default: 'raw'
+    },
+    contentHash: String
 });
 
 const projectSchema = new mongoose.Schema({

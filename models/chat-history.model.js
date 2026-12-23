@@ -20,7 +20,8 @@ const chatHistorySchema = new mongoose.Schema({
     },
     code: {
         type: String,
-        required: true
+        required: false,
+        default: ''
     },
     documentation: {
         type: String,
@@ -34,11 +35,48 @@ const chatHistorySchema = new mongoose.Schema({
         type: String,
         enum: ['ai', 'fallback', 'code-snippet'],
         default: 'fallback'
-    }
+    },
+    // Multi-format & Cloudinary metadata
+    inputType: {
+        type: String,
+        enum: ['text', 'image', 'pdf'],
+        default: 'text'
+    },
+    contentHash: {
+        type: String,
+        index: true
+    },
+    sourceMimeType: String,
+    sourceFileUrl: String,
+    sourceFilePublicId: String,
+    sourceFileResourceType: {
+        type: String,
+        enum: ['raw', 'image', 'video', 'auto'],
+        default: 'raw'
+    },
+    pdfUrl: String,
+    pdfPublicId: String,
+    pdfResourceType: {
+        type: String,
+        default: 'raw'
+    },
+    historySnapshotUrl: String,
+    historySnapshotPublicId: String,
+    documentationId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Documentation',
+        required: false
+    },
+    reuseCount: {
+        type: Number,
+        default: 0
+    },
+    lastReusedAt: Date
 }, { timestamps: true });
 
-// Index for faster queries
+// Indexes for faster queries & deduplication reuse
 chatHistorySchema.index({ userId: 1, createdAt: -1 });
+chatHistorySchema.index({ userId: 1, contentHash: 1 });
 
 const ChatHistory = mongoose.model("ChatHistory", chatHistorySchema);
 export default ChatHistory;

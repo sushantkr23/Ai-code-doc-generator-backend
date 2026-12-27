@@ -28,6 +28,9 @@ import chatHistoryRouter from "./routes/chat-history.routes.js"
 const app = express()
 const port = process.env.PORT || 5000
 
+// Trust reverse proxy headers (HTTPS cookies on Railway/Render/Nginx)
+app.set('trust proxy', 1);
+
 // Create temp upload directories
 const uploadDirs = ['uploads/projects', 'uploads/docs'];
 uploadDirs.forEach(dir => {

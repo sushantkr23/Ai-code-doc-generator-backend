@@ -106,25 +106,32 @@ export const logOut = async (req, res) => {
 
 export const googleAuth = (req, res, next) => {
     passport.authenticate("google", {
-        scope: ["profile", "email"]
+        scope: ["profile", "email"],
+        prompt: "select_account",
+        session: false
     })(req, res, next);
 };
 
 export const googleCallback = async (req, res, next) => {
-    passport.authenticate("google", async (err, user) => {
+    const clientUrl = (process.env.CLIENT_URL || "http://localhost:4200").replace(/\/+$/, "");
+
+    passport.authenticate("google", { session: false }, async (err, user, info) => {
         try {
             if (err) {
-                return res.redirect(`${process.env.CLIENT_URL}/login?error=oauth_error`);
+                console.error("❌ Google OAuth callback error:", err.message || err);
+                return res.redirect(`${clientUrl}/login?error=oauth_error`);
             }
             if (!user) {
-                return res.redirect(`${process.env.CLIENT_URL}/login?error=oauth_failed`);
+                console.error("❌ Google OAuth callback returned no user:", info);
+                return res.redirect(`${clientUrl}/login?error=oauth_failed`);
             }
 
             const token = await genToken(user._id);
             res.cookie("token", token, getCookieOptions());
-            res.redirect(`${process.env.CLIENT_URL}/dashboard`);
+            return res.redirect(`${clientUrl}/dashboard`);
         } catch (error) {
-            res.redirect(`${process.env.CLIENT_URL}/login?error=server_error`);
+            console.error("❌ Google OAuth token/redirect error:", error.message || error);
+            return res.redirect(`${clientUrl}/login?error=server_error`);
         }
     })(req, res, next);
 };

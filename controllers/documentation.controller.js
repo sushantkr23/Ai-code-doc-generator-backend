@@ -136,13 +136,44 @@ export const regenerateDocumentation = async (req, res) => {
             });
         }
 
+        if (existingDoc.sourceFilePublicId || existingDoc.sourceFileUrl) {
+            const sourceBuffer = await cloudinaryService.fetchAssetBuffer(
+                existingDoc.sourceFilePublicId,
+                existingDoc.sourceFileResourceType || (existingDoc.inputType === 'image' ? 'image' : 'raw'),
+                existingDoc.sourceFileUrl
+            );
+            const originalName = existingDoc.sourceFileName || existingDoc.title.replace(/ Documentation$/, '');
+            const mimeType = existingDoc.sourceMimeType || (existingDoc.inputType === 'pdf' ? 'application/pdf' : 'image/png');
+            const aiResult = await geminiService.generateDocumentationFromFile(
+                sourceBuffer,
+                mimeType,
+                originalName,
+                existingDoc.sourceLanguage || 'auto',
+                req.body.docStyle || 'detailed'
+            );
+            const pdfMeta = await documentationService.createAndStorePDF(aiResult.documentation, originalName, req.user._id);
+            existingDoc.content = aiResult.documentation;
+            existingDoc.sourceCode = aiResult.extractedCode || existingDoc.sourceCode || '';
+            existingDoc.sourceLanguage = aiResult.language || existingDoc.sourceLanguage;
+            existingDoc.generationType = aiResult.generationType;
+            existingDoc.pdfUrl = pdfMeta.pdfUrl;
+            existingDoc.pdfPublicId = pdfMeta.pdfPublicId;
+            existingDoc.pdfResourceType = pdfMeta.pdfResourceType;
+            existingDoc.filePath = pdfMeta.filePath;
+            await existingDoc.save();
+            return res.status(200).json({
+                message: 'Documentation regenerated successfully from source file',
+                documentation: existingDoc
+            });
+        }
+
         if (existingDoc.sourceCode) {
             const { doc: newDocumentation } = await documentationService.generateFromCodeSnippet(
                 existingDoc.sourceCode,
                 existingDoc.sourceLanguage || 'other',
                 existingDoc.sourceFileName || existingDoc.title.replace(/ Documentation$/, ''),
                 req.user._id,
-                { forceRegenerate: true }
+                { forceRegenerate: true, docStyle: req.body.docStyle || 'detailed' }
             );
             return res.status(200).json({
                 message: 'Documentation regenerated successfully',

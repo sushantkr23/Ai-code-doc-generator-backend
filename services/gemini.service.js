@@ -1,4 +1,5 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import axios from 'axios';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,35 +8,142 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.join(__dirname, '../.env') });
+
+const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+
 class GeminiService {
     constructor() {
         console.log('🔧 Initializing Gemini Service...');
         
-        const apiKey = process.env.GEMINI_API_KEY;
+        this.apiKey = (process.env.GEMINI_API_KEY || '').trim();
         
-        if (apiKey && apiKey.trim() !== '') {
-            this.genAI = new GoogleGenerativeAI(apiKey);
+        if (this.apiKey) {
+            this.genAI = new GoogleGenerativeAI(this.apiKey);
             this.model = this.genAI.getGenerativeModel({ 
-                model: 'gemini-2.5-flash',
+                model: GEMINI_MODELS[0],
                 generationConfig: {
-                    maxOutputTokens: 4096,
-                    temperature: 0.5,
+                    maxOutputTokens: 8192,
+                    temperature: 0.4,
                 }
             });
             this.useGeminiAPI = true;
-            console.log('✅ Gemini API enabled with gemini-2.5-flash');
+            console.log(`✅ Gemini API enabled (primary: ${GEMINI_MODELS[0]}, fallback chain ready)`);
         } else {
             this.useGeminiAPI = false;
             console.log('⚠️ GEMINI_API_KEY not found - using fallback documentation');
         }
     }
 
+    normalizeMimeType(mimeType, originalName = '') {
+        const lowerMime = (mimeType || '').toLowerCase().trim();
+        const ext = path.extname(originalName || '').toLowerCase();
+
+        const mimeAliases = {
+            'image/jpg': 'image/jpeg',
+            'image/pjpeg': 'image/jpeg',
+            'image/x-png': 'image/png',
+            'application/x-pdf': 'application/pdf'
+        };
+        if (mimeAliases[lowerMime]) return mimeAliases[lowerMime];
+
+        const extMap = {
+            '.pdf': 'application/pdf',
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.webp': 'image/webp',
+            '.gif': 'image/gif'
+        };
+        if (extMap[ext]) return extMap[ext];
+        if (lowerMime.startsWith('image/') || lowerMime === 'application/pdf') return lowerMime;
+        return 'text/plain';
+    }
+
+    async invokeGeminiWithFallback(parts, options = {}) {
+        if (!this.apiKey) {
+            throw new Error('GEMINI_API_KEY is not configured');
+        }
+
+        const temperature = options.temperature ?? 0.4;
+        const maxOutputTokens = options.maxOutputTokens ?? 8192;
+        const timeoutMs = options.timeoutMs ?? 60000;
+
+        // Convert parts to Gemini REST API format
+        const restParts = (Array.isArray(parts) ? parts : [parts]).map((part) => {
+            if (typeof part === 'string') {
+                return { text: part };
+            }
+            if (part?.inlineData) {
+                return {
+                    inline_data: {
+                        mime_type: part.inlineData.mimeType,
+                        data: part.inlineData.data
+                    }
+                };
+            }
+            return part;
+        });
+
+        let lastError = null;
+        for (const modelName of GEMINI_MODELS) {
+            try {
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(this.apiKey)}`;
+                const body = {
+                    contents: [{ role: 'user', parts: restParts }],
+                    generationConfig: {
+                        temperature,
+                        maxOutputTokens
+                    }
+                };
+
+                const response = await axios.post(url, body, {
+                    timeout: timeoutMs,
+                    headers: { 'Content-Type': 'application/json' }
+                });
+
+                const candidate = response.data?.candidates?.[0];
+                const candidateParts = candidate?.content?.parts || [];
+                // Skip internal reasoning ("thought": true) parts from Gemini 2.5 models
+                const text = candidateParts
+                    .filter((p) => !p.thought && typeof p.text === 'string')
+                    .map((p) => p.text)
+                    .join('\n')
+                    .trim();
+
+                if (text && text.length > 0) {
+                    const finishReason = candidate?.finishReason;
+                    if (finishReason === 'MAX_TOKENS') {
+                        console.warn(`⚠️ ${modelName} hit MAX_TOKENS limit (${text.length} chars)`);
+                    }
+                    return { text, model: modelName, finishReason };
+                }
+
+                const blockReason = response.data?.promptFeedback?.blockReason;
+                if (blockReason) {
+                    throw new Error(`Response blocked by safety filter (${blockReason})`);
+                }
+                throw new Error(`Model ${modelName} returned an empty response`);
+            } catch (err) {
+                const apiMsg = err.response?.data?.error?.message;
+                const status = err.response?.status;
+                lastError = new Error(apiMsg || err.message);
+                console.warn(`⚠️ Gemini model ${modelName} failed (${status || 'err'}): ${lastError.message}`);
+                // Try next model on 404/429/5xx/timeout/empty
+                if (status === 401 || status === 403) {
+                    break;
+                }
+            }
+        }
+
+        throw lastError || new Error('All Gemini models failed');
+    }
+
     getStyleInstruction(docStyle = 'detailed') {
         const styles = {
             concise: 'STYLE: Be crisp and concise. Focus on bullet points, signatures, key flow, and quick-start usage so a senior developer can scan it in 30 seconds.',
-            beginner: 'STYLE: Explain in simple, beginner-friendly language using short analogies. Define programming terms used, walk through every important line step-by-step, and highlight common mistakes.',
-            api: 'STYLE: Write production-grade API/technical reference documentation. Include signatures, parameter/return tables, error handling/exceptions, edge cases, time & space complexity, and copy-paste usage examples.',
-            detailed: 'STYLE: Write thorough, clear, educational documentation explaining both WHAT the code does and WHY it works that way.'
+            beginner: 'STYLE: Explain in simple, beginner-friendly language using clear everyday analogies. Define technical terms used, walk through every important line/step, and highlight common mistakes.',
+            api: 'STYLE: Write production-grade API/technical reference documentation. Include signatures, parameter/return Markdown tables, error handling/exceptions, edge cases, time & space complexity, and copy-paste usage examples.',
+            detailed: 'STYLE: Write thorough, clear, well-structured educational documentation explaining WHAT it does, HOW it works step-by-step, and WHY each important decision/logic works that way.'
         };
         return styles[docStyle] || styles.detailed;
     }
@@ -52,13 +160,13 @@ class GeminiService {
         try {
             console.log(`🤖 Using Gemini API for documentation generation (style=${docStyle})...`);
             const prompt = this.createComprehensivePrompt(codeContent, language, filename, docStyle);
-
-            const result = await this.model.generateContent(prompt);
-            const response = await result.response;
-            const documentation = response.text();
+            const { text: documentation, model } = await this.invokeGeminiWithFallback([prompt], {
+                maxOutputTokens: 8192,
+                temperature: 0.4
+            });
 
             if (documentation && documentation.trim().length > 150) {
-                console.log('✅ Gemini API documentation generated successfully');
+                console.log(`✅ Gemini (${model}) documentation generated successfully (${documentation.length} chars)`);
                 return {
                     content: documentation,
                     generationType: 'ai'
@@ -102,9 +210,7 @@ class GeminiService {
             };
         }
 
-        const effectiveMime = isPdf
-            ? 'application/pdf'
-            : (lowerMime.startsWith('image/') ? lowerMime : `image/${ext.replace('.', '') === 'jpg' ? 'jpeg' : ext.replace('.', '')}`);
+        const effectiveMime = this.normalizeMimeType(mimeType, originalName);
         const inputType = isPdf ? 'pdf' : 'image';
 
         if (!this.useGeminiAPI) {
@@ -119,56 +225,63 @@ class GeminiService {
         }
 
         try {
-            console.log(`🤖 Analyzing uploaded ${inputType.toUpperCase()} (${originalName}) with Gemini (style=${docStyle})...`);
+            console.log(`🤖 Analyzing uploaded ${inputType.toUpperCase()} (${originalName}, mime=${effectiveMime}, size=${(fileBuffer.length / 1024).toFixed(1)}KB) with Gemini (style=${docStyle})...`);
             const styleGuide = this.getStyleInstruction(docStyle);
-            const prompt = `You are an expert software engineer and technical documentation writer.
+            const prompt = `You are a senior software engineer, analyst, and technical documentation writer.
 ${styleGuide}
-Carefully inspect the attached ${inputType.toUpperCase()} file named "${originalName}" and extract EVERY piece of code, configuration, logic, comments, diagrams, or text visible in it.
 
-Return comprehensive Markdown documentation with the following exact structure:
+Carefully inspect EVERY page and detail of the attached ${inputType.toUpperCase()} file named "${originalName}".
+It may contain:
+- Source code (typed, screenshot, IDE photo, or handwritten),
+- Technical diagrams / flowcharts / UML / architecture,
+- Documentation, study notes, tables, forms, reports, or mixed code + text.
 
-# ${originalName} - Complete Code Documentation
+Accuracy rules:
+1. Transcribe code/text EXACTLY as shown — preserve variable names, indentation, syntax, and numbers accurately. If a character is blurry or uncertain, mark it briefly with a comment like \`// unclear\`.
+2. NEVER invent unrelated code or skip sections of the document. Cover ALL meaningful content visible in the ${inputType}.
+3. Explain clearly so the reader genuinely understands the logic, structure, purpose, and flow.
+
+Return clean, well-formatted Markdown with this exact structure:
+
+# ${originalName} - Complete Documentation
 
 ## Detected Language
-Write ONLY the primary programming language name in lowercase on a single line (for example: python, javascript, java, cpp, typescript, html, css, sql, or text).
-
-## Extracted Code
-Provide the complete, accurately transcribed code from the ${inputType} inside a single fenced code block. If the file contains multiple snippets or text, include everything faithfully.
+Write ONLY a single lowercase word on one line: the primary programming language (e.g., python, javascript, typescript, java, cpp, c, csharp, html, css, sql, json, go, rust, php) — OR \`document\` if the file contains general non-code content/notes/tables.
 
 ## 📋 Overview
-Explain clearly what this code/document does and its main purpose.
+Summarize clearly in 3-5 sentences what this ${inputType} contains, its main purpose, and who it is for.
+
+## Extracted Code
+If the ${inputType} contains code, provide the complete, accurately transcribed code inside a single fenced code block with the language tag.
+If it contains structured text, notes, or tables instead of code, write a concise accurate transcription inside a \`\`\`text code block.
 
 ## 🔑 Key Components
-### Imports / Dependencies
-List every import, library, package, or dependency mentioned and explain why it is used.
+Use clean bullet points or Markdown tables to break down:
+- **Imports / Dependencies** (if any — explain why each is used)
+- **Classes / Structures / Entities** (if any — responsibilities & key fields)
+- **Variables & Constants** (name, type, purpose)
+- **Functions / Methods** (signature, parameters, return value, purpose)
+- *(For non-code documents)* **Key Sections, Data Points, or Diagram Nodes** and how they connect.
 
-### Classes / Structures (if any)
-Explain each class, interface, struct, or data model with its attributes and responsibilities.
-
-### Variables & Constants
-List every important variable/constant with its name, type, and purpose.
-
-### Functions / Methods
-For every function/method explain:
-- Name & signature
-- Parameters
-- Return value
-- Step-by-step purpose and behavior
-
-## 📖 Full Code Explanation
-Walk through the entire code section by section and line by line for important logic. Explain WHY things work the way they do, including control flow, loops, conditions, error handling, and data processing.
+## 📖 Detailed Explanation
+Walk through the entire code/document step by step from top to bottom.
+For important lines, formulas, conditions, loops, queries, or diagram steps:
+- Explain **WHAT** it does
+- Explain **WHY** it is written/structured that way
+- Trace how data flows from input to output.
 
 ## 💻 How to Use & Run
-Requirements, setup steps, and run commands.
+If it is code: list prerequisites, setup steps, and exact run commands.
+If it is a document/diagram: explain how to apply, read, or implement it in practice.
 
 ## 💡 Practical Example
-Show realistic sample input, execution flow, and output.
+Show one realistic worked example (Sample Input → Step-by-step Execution → Expected Output).
 
-## ⚠️ Edge Cases, Bugs & Improvements
-Note any potential bugs, edge cases, complexity notes (time/space), and recommended improvements.
+## ⚠️ Edge Cases, Potential Bugs & Improvements
+Note any visible bugs, syntax issues, missing validation, edge cases, time/space complexity (if algorithmic), or practical improvements.
 
 ## ⚡ Key Takeaways
-Summarize the most important points to remember.`;
+Summarize the 4-5 most important points to remember.`;
 
             const filePart = {
                 inlineData: {
@@ -177,9 +290,11 @@ Summarize the most important points to remember.`;
                 }
             };
 
-            const result = await this.model.generateContent([prompt, filePart]);
-            const response = await result.response;
-            const documentation = response.text();
+            const { text: documentation, model } = await this.invokeGeminiWithFallback([prompt, filePart], {
+                maxOutputTokens: 8192,
+                temperature: 0.3,
+                timeoutMs: 90000
+            });
 
             if (!documentation || documentation.trim().length < 100) {
                 throw new Error('AI returned insufficient content for the uploaded file');
@@ -188,7 +303,7 @@ Summarize the most important points to remember.`;
             const extractedCode = this.extractCodeBlockFromDoc(documentation) || '';
             const detectedLanguage = this.extractLanguageFromDoc(documentation, languageHint, inputType);
 
-            console.log(`✅ ${inputType.toUpperCase()} analyzed successfully (${documentation.length} chars, lang=${detectedLanguage})`);
+            console.log(`✅ ${inputType.toUpperCase()} analyzed successfully with ${model} (${documentation.length} chars, lang=${detectedLanguage})`);
             return {
                 documentation,
                 extractedCode,
@@ -199,7 +314,7 @@ Summarize the most important points to remember.`;
         } catch (error) {
             console.error(`❌ Gemini ${inputType} analysis error:`, error.message);
             return {
-                documentation: `# ${originalName} - ${inputType.toUpperCase()} Analysis Failed\n\nWe saved your uploaded ${inputType} file securely to Cloudinary, but AI analysis failed.\n\n**Error:** ${error.message}\n\nPlease verify your \`GEMINI_API_KEY\` and try regenerating.`,
+                documentation: `# ${originalName} - ${inputType.toUpperCase()} Analysis Failed\n\nWe saved your uploaded ${inputType} file securely, but AI analysis failed.\n\n**Error:** ${error.message}\n\nPlease check that:\n- Your \`GEMINI_API_KEY\` is valid and has quota remaining\n- The ${inputType} file is clear, readable, and under 15MB\n- Try clicking **Regenerate Fresh** once the issue is resolved.`,
                 extractedCode: '',
                 language: languageHint && languageHint !== 'auto' ? languageHint : inputType,
                 generationType: 'fallback',
@@ -225,10 +340,10 @@ Summarize the most important points to remember.`;
         if (languageHint && languageHint !== 'auto' && languageHint !== 'other') {
             return languageHint.toLowerCase();
         }
-        const match = docText.match(/##\s*Detected Language\s*\n+\s*([a-zA-Z0-9+#_-]+)/i);
+        const match = docText.match(/##\s*Detected Language\s*\n+\s*`?([a-zA-Z0-9+#_-]+)`?/i);
         if (match && match[1]) {
             const lang = match[1].toLowerCase().trim();
-            const map = { 'c++': 'cpp', 'c#': 'csharp', 'js': 'javascript', 'ts': 'typescript', 'py': 'python' };
+            const map = { 'c++': 'cpp', 'c#': 'csharp', 'js': 'javascript', 'ts': 'typescript', 'py': 'python', 'doc': 'document' };
             return map[lang] || lang;
         }
         return fallbackType || 'other';
@@ -257,9 +372,11 @@ Do NOT include extra explanation outside the PlantUML block. Start with @startum
 CODE:
 ${codeContent.slice(0, 12000)}`;
 
-            const result = await this.model.generateContent(prompt);
-            const response = await result.response;
-            const raw = response.text().replace(/```plantuml|```/gi, '').trim();
+            const { text } = await this.invokeGeminiWithFallback([prompt], {
+                maxOutputTokens: 4096,
+                temperature: 0.3
+            });
+            const raw = text.replace(/```plantuml|```/gi, '').trim();
 
             if (raw.includes('@startuml') && raw.includes('@enduml')) {
                 return raw;
